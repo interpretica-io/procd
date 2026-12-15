@@ -1280,6 +1280,51 @@ static bool mount_opts_has(const char *opts, const char *needle)
 	return false;
 }
 
+/* true when the mount on @path and each mount below it are read-only */
+static bool mountinfo_tree_readonly(const char *path)
+{
+	size_t plen = strlen(path);
+	bool found = false, ro = true;
+	char *line = NULL;
+	size_t linecap = 0;
+	FILE *f;
+
+	f = fopen("/proc/self/mountinfo", "re");
+	if (!f)
+		return false;
+
+	while (ro && getline(&line, &linecap, f) >= 0) {
+		char *mp, *opts, *save = NULL, *optsave = NULL;
+		char *tok;
+		bool this_ro = false;
+
+		strtok_r(line, " ", &save);
+		strtok_r(NULL, " ", &save);
+		strtok_r(NULL, " ", &save);
+		strtok_r(NULL, " ", &save);
+		mp = strtok_r(NULL, " ", &save);
+		opts = strtok_r(NULL, " ", &save);
+		if (!mp || !opts)
+			continue;
+		mountinfo_unescape(mp);
+		if (strncmp(mp, path, plen) || (mp[plen] && mp[plen] != '/'))
+			continue;
+
+		for (tok = strtok_r(opts, ",", &optsave); tok;
+		     tok = strtok_r(NULL, ",", &optsave))
+			if (!strcmp(tok, "ro"))
+				this_ro = true;
+
+		found = true;
+		ro = this_ro;
+	}
+
+	free(line);
+	fclose(f);
+
+	return found && ro;
+}
+
 static int do_mount(const char *root, const char *orig_source, const char *target, const char *filesystemtype,
 		    unsigned long orig_mountflags, unsigned long propflags, const char *optstr, int error, bool inner,
 		    int source_fd)
@@ -1519,6 +1564,33 @@ static int do_mount(const char *root, const char *orig_source, const char *targe
 mount_ok:
 	DEBUG("mount %s%s %s (%s)\n", (mountflags & MS_BIND)?"-B ":"", source, new,
 	      (mountflags & MS_RDONLY)?"ro":"rw");
+
+	/*
+	 * The remount of a recursive bind changes the top mount only: a mount
+	 * nested in the source stays writable. Make each mount read-only.
+	 * When that fails, keep the bind only if each mount is read-only
+	 * already, and remove it if not.
+	 */
+	if (is_bind && (orig_mountflags & MS_REC) && (orig_mountflags & MS_RDONLY)) {
+		struct ujail_mount_attr attr = { .attr_set = MOUNT_ATTR_RDONLY };
+
+		if (sys_mount_setattr(AT_FDCWD, new, AT_RECURSIVE, &attr, sizeof(attr)) < 0 &&
+		    (err = errno, !mountinfo_tree_readonly(new))) {
+			errno = err;
+			if (error)
+				ERROR("failed to make %s read-only in each submount: %m\n", new);
+			else
+				WARNING("could not make optional %s read-only in each submount: %m\n", new);
+
+			if (umount2(new, MNT_DETACH)) {
+				ERROR("failed to remove the mount on %s: %m\n", new);
+				ret = error ?: -1;
+			} else {
+				ret = error;
+			}
+			goto free_source_out;
+		}
+	}
 
 	if (propflags && mount("none", new, "none", propflags, NULL)) {
 		if (error)
