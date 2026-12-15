@@ -158,6 +158,321 @@ int sys_openat2(int dfd, const char *path, struct open_how *how, size_t size)
 
 static int jailroot_dirfd = -1;
 
+/* open @rel below the root @rootfd; symlinks resolve inside that root */
+static int jail_open_beneath(int rootfd, const char *rel, int flags)
+{
+	struct open_how how = {
+		.flags = flags | O_CLOEXEC,
+		.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+	};
+
+	while (*rel == '/')
+		++rel;
+
+	return sys_openat2(rootfd, *rel ? rel : ".", &how, sizeof(how));
+}
+
+static int fd_mnt_id(int fd);
+
+/* IDs of the mounts that a symlink of the root moved from their destination */
+struct moved_mount {
+	struct list_head list;
+	int mnt_id;
+};
+static LIST_HEAD(moved_mounts);
+
+static int moved_mount_add(int mnt_id)
+{
+	struct moved_mount *m = calloc(1, sizeof(*m));
+
+	if (!m)
+		return -1;
+
+	m->mnt_id = mnt_id;
+	list_add_tail(&m->list, &moved_mounts);
+
+	return 0;
+}
+
+/* true when @fd is on a mount that a symlink moved, or its mount is not known */
+static bool fd_in_moved_mount(int fd)
+{
+	struct moved_mount *m;
+	int id;
+
+	if (list_empty(&moved_mounts))
+		return false;
+
+	id = fd_mnt_id(fd);
+	if (id < 0)
+		return true;
+
+	list_for_each_entry(m, &moved_mounts, list)
+		if (m->mnt_id == id)
+			return true;
+
+	return false;
+}
+
+/* ID of the mount at the top of @path, -1 when it is not known */
+static int path_mnt_id(const char *path)
+{
+	int fd, id;
+
+	fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+
+	id = fd_mnt_id(fd);
+	close(fd);
+
+	return id;
+}
+
+/*
+ * Open the directory @rel below the root @rootfd to create an entry in it.
+ * A plain path can go into a mount that an earlier entry made at its
+ * configured destination. A symlink must not send the creation into the
+ * source of a bind mount: a path with a symlink must stay on the mount of the
+ * root, and a plain path must not go into a mount that a symlink moved.
+ */
+static int jail_open_create_dir(int rootfd, const char *rel)
+{
+	struct open_how how = {
+		.flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+		.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+	};
+	int fd;
+
+	while (*rel == '/')
+		++rel;
+	if (!*rel)
+		rel = ".";
+
+	fd = sys_openat2(rootfd, rel, &how, sizeof(how));
+	if (fd >= 0 && fd_in_moved_mount(fd)) {
+		close(fd);
+		errno = EXDEV;
+		return -1;
+	}
+	if (fd >= 0 || errno != ELOOP)
+		return fd;
+
+	how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
+	return sys_openat2(rootfd, rel, &how, sizeof(how));
+}
+
+/* true when the lookup of @rel below the root @rootfd goes through a symlink */
+static bool jail_path_has_symlink(int rootfd, const char *rel)
+{
+	struct open_how how = {
+		.flags = O_PATH | O_CLOEXEC,
+		.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+	};
+	int fd;
+
+	while (*rel == '/')
+		++rel;
+
+	fd = sys_openat2(rootfd, *rel ? rel : ".", &how, sizeof(how));
+	if (fd < 0)
+		return true;
+
+	close(fd);
+	return false;
+}
+
+/* mkdir -p below the root @rootfd; each lookup starts at that root */
+static int jail_mkdir_p(int rootfd, const char *rel)
+{
+	char buf[PATH_MAX];
+	char *p, *end, saved, psaved;
+	int parent, dir, ret;
+
+	while (*rel == '/')
+		++rel;
+
+	if (strlen(rel) >= sizeof(buf)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	strcpy(buf, rel);
+
+	for (p = buf; *p; p = end + strspn(end, "/")) {
+		end = p + strcspn(p, "/");
+		saved = *end;
+		*end = '\0';
+		dir = jail_open_beneath(rootfd, buf, O_PATH | O_DIRECTORY);
+		if (dir < 0 && errno == ENOENT) {
+			psaved = *p;
+			*p = '\0';
+			parent = jail_open_create_dir(rootfd, buf);
+			*p = psaved;
+			if (parent < 0)
+				return -1;
+			ret = mkdirat(parent, p, 0755);
+			close(parent);
+			if (ret && errno != EEXIST)
+				return -1;
+			dir = jail_open_beneath(rootfd, buf, O_PATH | O_DIRECTORY);
+		}
+		*end = saved;
+		if (dir < 0)
+			return -1;
+		close(dir);
+	}
+
+	return 0;
+}
+
+/* create the empty file @rel below the root @rootfd, as a bind mount target */
+static int jail_create_file(int rootfd, const char *rel)
+{
+	char dir[PATH_MAX], base[PATH_MAX];
+	int parent, fd;
+
+	while (*rel == '/')
+		++rel;
+
+	if (strlen(rel) >= sizeof(dir)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	if (!*rel || rel[strlen(rel) - 1] == '/') {
+		errno = EISDIR;
+		return -1;
+	}
+
+	fd = jail_open_beneath(rootfd, rel, O_PATH);
+	if (fd >= 0) {
+		close(fd);
+		errno = EEXIST;
+		return -1;
+	}
+
+	strcpy(dir, rel);
+	strcpy(base, rel);
+
+	if (jail_mkdir_p(rootfd, dirname(dir)))
+		return -1;
+
+	strcpy(dir, rel);
+	parent = jail_open_create_dir(rootfd, dirname(dir));
+	if (parent < 0)
+		return -1;
+
+	fd = openat(parent, basename(base),
+		    O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	close(parent);
+
+	return fd;
+}
+
+/* ID of the mount that @fd is on, -1 when it is not known */
+static int fd_mnt_id(int fd)
+{
+	char name[64];
+	char *line = NULL;
+	size_t linecap = 0;
+	int id = -1;
+	FILE *f;
+
+	snprintf(name, sizeof(name), "/proc/self/fdinfo/%d", fd);
+	f = fopen(name, "re");
+	if (!f)
+		return -1;
+
+	while (getline(&line, &linecap, f) >= 0)
+		if (sscanf(line, "mnt_id: %d", &id) == 1)
+			break;
+
+	free(line);
+	fclose(f);
+
+	return id;
+}
+
+/* true when @path, with no symlink followed at its end, names the object of @fd */
+static bool path_names_fd(const char *path, int fd)
+{
+	struct stat a, b;
+	bool same;
+	int pfd;
+
+	pfd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	if (pfd < 0)
+		return false;
+
+	same = !fstat(fd, &a) && !fstat(pfd, &b) &&
+	       a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
+	       fd_mnt_id(fd) >= 0 && fd_mnt_id(fd) == fd_mnt_id(pfd);
+	close(pfd);
+
+	return same;
+}
+
+/*
+ * Put into @path the place of @rel below the root @rootfd, with the symlinks
+ * resolved inside that root. mount() follows symlinks, so it must not get a
+ * path that still has one. @below gets the part of @path after the root.
+ */
+static int jail_target_resolve(int rootfd, const char *rel, char *path, size_t len,
+			       const char **below)
+{
+	char name[64];
+	char root[PATH_MAX];
+	ssize_t rlen, n;
+	int fd, err;
+
+	snprintf(name, sizeof(name), "/proc/self/fd/%d", rootfd);
+	rlen = readlink(name, root, sizeof(root));
+	if (rlen < 0)
+		return -1;
+
+	fd = jail_open_beneath(rootfd, rel, O_PATH);
+	if (fd < 0)
+		return -1;
+
+	snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+	n = readlink(name, path, len);
+	err = errno;
+	if (n < 0) {
+		close(fd);
+		errno = err;
+		return -1;
+	}
+	if ((size_t)n >= len || (size_t)rlen >= sizeof(root)) {
+		close(fd);
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	path[n] = '\0';
+
+	/*
+	 * The name of an fd is not always a path of its object: the kernel
+	 * marks the name of an unlinked file. Use the path only when it leads
+	 * back to the same object on the same mount.
+	 */
+	if (!path_names_fd(path, fd)) {
+		close(fd);
+		errno = ESTALE;
+		return -1;
+	}
+	close(fd);
+
+	/* "/" as the root gives a path that starts at the root already */
+	if (rlen == 1 && root[0] == '/')
+		rlen = 0;
+	if (n < rlen || memcmp(path, root, rlen) || (path[rlen] && path[rlen] != '/')) {
+		errno = ESTALE;
+		return -1;
+	}
+	if (below)
+		*below = path + rlen;
+
+	return 0;
+}
+
 static unsigned int idmap_host_offset;
 
 void jail_set_idmap_offset(unsigned int offset)
@@ -974,8 +1289,13 @@ static int do_mount(const char *root, const char *orig_source, const char *targe
 	char tmpfs_data[512];
 	char devpts_data[512];
 	const char *mount_data;
+	const char *target_rel = target ? target : orig_source;
+	const char *resolved;
 	char *source = (char *)orig_source;
 	int fd, err, ret = 0;
+	int rootfd = -1;
+	int before_id = -1, now_id;
+	bool moved = false;
 	bool is_bind = (orig_mountflags & MS_BIND);
 	bool is_mask = (source == (void *)(-1));
 	bool use_fd = false;
@@ -1000,7 +1320,39 @@ static int do_mount(const char *root, const char *orig_source, const char *targe
 
 	snprintf(new, sizeof(new), "%s%s", root, target?target:source);
 
+	/* refuse a target that does not fit before any change to the filesystem */
+	if (strlen(root) + strlen(target_rel) >= sizeof(new)) {
+		if (error)
+			ERROR("mount target %s is too long\n", target_rel);
+		ret = error;
+		goto free_source_out;
+	}
+
+	/*
+	 * An earlier mount on the jail root covers the tree that
+	 * jailroot_dirfd is in: look up the target in the tree that mount()
+	 * sees.
+	 */
+	rootfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (rootfd < 0) {
+		ERROR("open(%s, O_PATH|O_DIRECTORY): %m\n", root);
+		ret = error ?: -1;
+		goto free_source_out;
+	}
+
 	if (is_mask) {
+		if (jail_target_resolve(rootfd, target_rel, new, sizeof(new), NULL)) {
+			err = errno;
+			close(rootfd);
+			if (err == ENOENT || err == ENOTDIR)
+				return 0; /* doesn't exists, nothing to mask */
+			errno = err;
+			if (error)
+				ERROR("failed to resolve %s in the jail: %m\n", target_rel);
+			return error;
+		}
+		close(rootfd);
+
 		if (stat(new, &s))
 			return 0; /* doesn't exists, nothing to mask */
 
@@ -1027,23 +1379,9 @@ static int do_mount(const char *root, const char *orig_source, const char *targe
 	}
 
 	if (!is_bind || (source && S_ISDIR(s.st_mode))) {
-		mkdir_p(new, 0755);
+		jail_mkdir_p(rootfd, target_rel);
 	} else if (is_bind && source) {
-		const char *target_rel = target ? target : source;
-		struct open_how how = {
-			.flags = O_CREAT | O_WRONLY | O_TRUNC | O_EXCL | O_CLOEXEC,
-			.mode = 0644,
-			.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
-		};
-
-		assert(target_rel);
-		mkdir_p(dirname(new), 0755);
-		snprintf(new, sizeof(new), "%s%s", root, target?target:source);
-		while (*target_rel == '/')
-			++target_rel;
-		fd = (jailroot_dirfd >= 0)
-		     ? sys_openat2(jailroot_dirfd, target_rel, &how, sizeof(how))
-		     : open(new, O_CREAT|O_WRONLY|O_TRUNC|O_EXCL|O_CLOEXEC, 0644);
+		fd = jail_create_file(rootfd, target_rel);
 		if (fd >= 0)
 			close(fd);
 
@@ -1053,6 +1391,43 @@ static int do_mount(const char *root, const char *orig_source, const char *targe
 			ret = errno;
 			goto free_source_out;
 		}
+	}
+
+	if (jail_target_resolve(rootfd, target_rel, new, sizeof(new), &resolved)) {
+		if (error)
+			ERROR("failed to resolve mount target %s in the jail: %m\n", target_rel);
+		else
+			WARNING("could not resolve optional mount target %s in the jail: %m\n", target_rel);
+
+		ret = error;
+		goto free_source_out;
+	}
+
+	/*
+	 * A symlink moves this mount from its configured destination. Note the
+	 * mount that is there now, to find out at the end if a new one is.
+	 */
+	if (jail_path_has_symlink(rootfd, target_rel)) {
+		before_id = path_mnt_id(new);
+		if (before_id < 0) {
+			ERROR("failed to get the mount of %s\n", new);
+			ret = error ?: -1;
+			goto free_source_out;
+		}
+		moved = true;
+	}
+
+	/*
+	 * parseOCImount() refuses a writable bind on /proc or /sys by the
+	 * configured destination. Refuse one that a symlink leads there.
+	 */
+	if (is_bind && source && !inner && !(orig_mountflags & MS_RDONLY) &&
+	    is_proc_or_sys_path(resolved) && !is_proc_or_sys_path(target_rel)) {
+		ERROR("writable bind mount on %s leads to %s; "
+		      "refusing to allow write access to /proc or /sys\n",
+		      target_rel, resolved);
+		ret = error;
+		goto free_source_out;
 	}
 
 	if (is_bind) {
@@ -1153,6 +1528,15 @@ mount_ok:
 	}
 
 free_source_out:
+	if (moved) {
+		now_id = path_mnt_id(new);
+		if (now_id != before_id && (now_id < 0 || moved_mount_add(now_id))) {
+			ERROR("failed to record the mount on %s\n", new);
+			ret = ret ?: -1;
+		}
+	}
+	if (rootfd >= 0)
+		close(rootfd);
 	if (inner)
 		free(source);
 
@@ -1710,8 +2094,10 @@ int mount_all(const char *jailroot, const char *jail_dev) {
 	build_noafile();
 
 	jailroot_dirfd = open(jailroot, O_PATH | O_DIRECTORY | O_CLOEXEC);
-	if (jailroot_dirfd < 0)
+	if (jailroot_dirfd < 0) {
 		ERROR("mount_all: open(%s, O_PATH|O_DIRECTORY): %m\n", jailroot);
+		return -1;
+	}
 
 	avl_for_each_element(&libraries, l, avl)
 		add_mount_bind(l->path, 1, -1);
